@@ -210,6 +210,13 @@ def hinge_gan(score_real, score_fake):
     return loss_dis / 2, loss_gen
 
 
+def relativistic_gan(score_real, score_fake):
+    diff = score_real - score_fake
+    loss_dis = nn.functional.softplus(-diff).mean()
+    loss_gen = nn.functional.softplus(diff).mean()
+    return loss_dis / 2, loss_gen
+
+
 def ls_gan(score_real, score_fake):
     loss_dis = (score_real - 1).pow(2) + score_fake.pow(2)
     loss_dis = loss_dis.mean()
@@ -842,7 +849,7 @@ def get_weights_from_pattern(pattern: str):
         raise ValueError('Cannot parse pattern : %s'%pattern)
     weights = list(map(parse_weight_shortcut, weights))
 
-    state_dict = dict(torch.load(model_path)['state_dict'])
+    state_dict = dict(torch.load(model_path, map_location="cpu", weights_only=False)['state_dict'])
     filtered_dict = parse_dict_with_regexps(state_dict, weights)
     if len(filtered_dict) == 0:
         raise KeyError("no weights found for patterns : %s"%weights)

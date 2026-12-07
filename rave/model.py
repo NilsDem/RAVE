@@ -209,6 +209,10 @@ class RAVE(pl.LightningModule):
         update_pca=True,
         gradient_clip_gen: Optional[float] = None,
         gradient_clip_dis: Optional[float] = None,
+        r1_gamma: float = 0.0,
+        r2_gamma: float = 0.0,
+        gp_every: int = 1,
+        gp_floor: float = 0.0,
         output_transform: Optional[ad.transforms.Transform] = None
     ):
         super().__init__()
@@ -237,6 +241,11 @@ class RAVE(pl.LightningModule):
         self.discriminator = discriminator(n_channels=n_channels)
         self.gradient_clip_gen = gradient_clip_gen
         self.gradient_clip_dis = gradient_clip_dis
+        self.r1_gamma = r1_gamma
+        self.r2_gamma = r2_gamma
+        self.gp_every = gp_every
+        self.gp_floor = gp_floor
+        self._dis_step_count = 0
 
         self.audio_distance = audio_distance()
         self.multiband_audio_distance = multiband_audio_distance() if multiband_audio_distance is not None else None
@@ -405,10 +414,15 @@ class RAVE(pl.LightningModule):
         return super().load_state_dict(state_dict, strict, assign)
 
     def import_weights(self, weight_dict, strict=False):
+        weight_dict = self._remap_legacy_conv2d_keys(weight_dict)
         state_dict = self.state_dict()
         invalid_keys = []
         valid_keys = []
-        for k, v in weight_dict.items(): 
+        projection_keys = []
+        for k, v in weight_dict.items():
+            if k.startswith('projections.'):
+                projection_keys.append(k)
+                continue
             assert k in state_dict, "cannot update weight %s k: does not exist in model"%k
             if strict:
                 if v.shape != state_dict[k].shape:
@@ -425,13 +439,19 @@ class RAVE(pl.LightningModule):
                 logging.warning(error_description)
 
         for k in valid_keys:
-            try: 
-                self.get_parameter(k).data = v
-            except AttributeError: 
+            src = weight_dict[k]
+            try:
+                self.get_parameter(k).data.copy_(src)
+            except AttributeError:
                 try:
-                    self.get_buffer(k).data = v
+                    self.get_buffer(k).data.copy_(src)
                 except Exception as e:
                     raise e
+
+        for k in projection_keys:
+            proj_name = k.replace('projections.', '', 1)
+            proj = weight_dict[k].clone()
+            self.projections[proj_name] = proj.float() if proj.is_floating_point() else proj
                 
 
     def _mel_encode(self, x: torch.Tensor):
@@ -624,6 +644,84 @@ class RAVE(pl.LightningModule):
         self.log('finetune_steps', float(self.finetune_steps + 1))
         self.finetune_steps += 1
 
+    def _discriminator_gp_step(self, x_raw, y_raw, dis_opt):
+        """Discriminator update with per-scale accumulated R1/R2 gradient penalty."""
+        dis_opt.zero_grad()
+        if hasattr(self.discriminator, "sub_discriminators"):
+            sub_discs = self.discriminator.sub_discriminators()
+        else:
+            sub_discs = [self.discriminator]
+        n_scales = len(sub_discs)
+        loss_dis_total = x_raw.new_zeros(())
+        pred_real_total = x_raw.new_zeros(())
+        pred_fake_total = x_raw.new_zeros(())
+        r1_total = x_raw.new_zeros(())
+        r2_total = x_raw.new_zeros(())
+        gp_total = x_raw.new_zeros(())
+
+        for sub_d in sub_discs:
+            xr = x_raw.detach().requires_grad_(self.r1_gamma > 0)
+            yf = y_raw.detach().requires_grad_(self.r2_gamma > 0)
+            feats_real = sub_d(xr)
+            feats_fake = sub_d(yf)
+            score_real = feats_real[-1] if isinstance(feats_real, (list, tuple)) else feats_real
+            score_fake = feats_fake[-1] if isinstance(feats_fake, (list, tuple)) else feats_fake
+            if isinstance(score_real, (list, tuple)):
+                score_real = score_real[-1]
+                score_fake = score_fake[-1]
+
+            _dis, _ = self.gan_loss(score_real, score_fake)
+            scale_dis = 2.0 * _dis / n_scales
+            scale_loss = scale_dis
+
+            gp_inputs = []
+            gp_output = None
+            if self.r1_gamma > 0:
+                gp_inputs.append(xr)
+                r_mean = score_real.mean(dim=tuple(range(1, score_real.ndim))).sum()
+                gp_output = r_mean if gp_output is None else gp_output + r_mean
+            if self.r2_gamma > 0:
+                gp_inputs.append(yf)
+                f_mean = score_fake.mean(dim=tuple(range(1, score_fake.ndim))).sum()
+                gp_output = f_mean if gp_output is None else gp_output + f_mean
+
+            if gp_inputs:
+                grads = torch.autograd.grad(
+                    outputs=gp_output,
+                    inputs=gp_inputs,
+                    create_graph=True,
+                )
+                idx = 0
+                scale_gp = x_raw.new_zeros(())
+                if self.r1_gamma > 0:
+                    g_r = grads[idx].float()
+                    idx += 1
+                    r1_raw = g_r.square().sum(dim=tuple(range(1, g_r.ndim))).mean()
+                    r1_pen = torch.relu(r1_raw - self.gp_floor)
+                    scale_gp = scale_gp + (0.5 * self.r1_gamma * self.gp_every / n_scales) * r1_pen
+                    r1_total = r1_total + r1_raw.detach() / n_scales
+                if self.r2_gamma > 0:
+                    g_f = grads[idx].float()
+                    r2_raw = g_f.square().sum(dim=tuple(range(1, g_f.ndim))).mean()
+                    r2_pen = torch.relu(r2_raw - self.gp_floor)
+                    scale_gp = scale_gp + (0.5 * self.r2_gamma * self.gp_every / n_scales) * r2_pen
+                    r2_total = r2_total + r2_raw.detach() / n_scales
+                scale_loss = scale_loss + scale_gp
+                gp_total = gp_total + scale_gp.detach()
+
+            scale_loss.backward()
+            loss_dis_total = loss_dis_total + scale_dis.detach()
+            pred_real_total = pred_real_total + score_real.detach().mean()
+            pred_fake_total = pred_fake_total + score_fake.detach().mean()
+
+        if self.gradient_clip_dis is not None:
+            torch.nn.utils.clip_grad_norm_(
+                self.discriminator.parameters(),
+                self.gradient_clip_dis,
+            )
+        dis_opt.step()
+        return loss_dis_total, pred_real_total, pred_fake_total, r1_total, r2_total, gp_total
+
     def training_step(self, batch, batch_idx):
         p = Profiler()
         finetune = getattr(self, 'finetune_mode', None) is not None
@@ -702,7 +800,29 @@ class RAVE(pl.LightningModule):
 
         feature_matching_distance = 0.
 
-        if adversarial:  # DISCRIMINATION
+        r1_gamma = getattr(self, 'r1_gamma', 0.0)
+        r2_gamma = getattr(self, 'r2_gamma', 0.0)
+        gp_every = getattr(self, 'gp_every', 1)
+        do_gp = (
+            discriminator_turn
+            and (r1_gamma > 0 or r2_gamma > 0)
+            and (getattr(self, '_dis_step_count', 0) % gp_every == 0)
+        )
+        if discriminator_turn:
+            self._dis_step_count = getattr(self, '_dis_step_count', 0) + 1
+
+        gp_logs = {}
+        if do_gp:
+            loss_dis, pred_real, pred_fake, r1_val, r2_val, loss_gp = self._discriminator_gp_step(
+                x_raw, y_raw, dis_opt
+            )
+            loss_adv = torch.tensor(0.).to(x_raw)
+            gp_logs['loss_gp'] = loss_gp
+            if r1_gamma > 0:
+                gp_logs['r1_grad_norm_sq'] = r1_val
+            if r2_gamma > 0:
+                gp_logs['r2_grad_norm_sq'] = r2_val
+        elif adversarial:  # DISCRIMINATION
             if finetune or discriminator_turn:
                 xy = torch.cat([x_raw, y_raw], 0)
             if finetune or discriminator_turn:
@@ -776,7 +896,9 @@ class RAVE(pl.LightningModule):
             loss_gen['adversarial'] = loss_adv  #REMOVE DOUBLE WEIGHTING self.loss_weight('adversarial', batch_idx) *
 
         # OPTIMIZATION
-        if finetune:
+        if do_gp:
+            p.tick('dis gp opt')
+        elif finetune:
             self._finetune_update(loss_gen, loss_dis, adversarial)
         elif not (batch_idx %
                 self.update_discriminator_every) and self.warmed_up:
@@ -812,6 +934,8 @@ class RAVE(pl.LightningModule):
             self.log("loss_dis", loss_dis)
             self.log("pred_real", pred_real.mean())
             self.log("pred_fake", pred_fake.mean())
+            if gp_logs:
+                self.log_dict(gp_logs)
 
         self.log_dict(loss_gen)
         p.tick('logging')

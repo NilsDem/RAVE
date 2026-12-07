@@ -35,7 +35,7 @@ def feature_matching_function(x, y, normalize_losses):
 # ─── Building blocks ──────────────────────────────────────────────────────────
 
 
-NORMS = ("instance", "group")
+NORMS = ("instance", "group", "none")
 
 
 def make_norm(norm: str, channels: int) -> nn.Module:
@@ -44,13 +44,20 @@ def make_norm(norm: str, channels: int) -> nn.Module:
     instance: InstanceNorm2d, one mean / variance per channel and example.
     group: GroupNorm(1, C) with a per-channel affine, one mean / variance per example over C x F x T
         (SpectroStream's layer norm): it keeps the relative statistics between the channels of a clip
-        (spectral balance), which InstanceNorm2d removes."""
+        (spectral balance), which InstanceNorm2d removes.
+    none: Identity (no feature normalisation; intended to be paired with weight_norm)."""
     if norm == "instance":
         return nn.InstanceNorm2d(channels)
     if norm == "group":
         return nn.GroupNorm(1, channels, affine=True)
+    if norm == "none":
+        return nn.Identity()
     raise ValueError(f"the discriminator norm must be one of {NORMS}, got {norm!r} "
-                     "(gin: spectro_discriminator.SpectroDiscriminator.norm = 'group' | 'instance')")
+                     "(gin: spectro_discriminator.SpectroDiscriminator.norm = 'group' | 'instance' | 'none')")
+
+
+def _maybe_weight_norm(module: nn.Module, enabled: bool) -> nn.Module:
+    return nn.utils.weight_norm(module) if enabled else module
 
 
 class DiscEncoderBlock2D(nn.Module):
@@ -63,28 +70,44 @@ class DiscEncoderBlock2D(nn.Module):
                  ratio=2,
                  freq_ratio=2,
                  kernel_multiplier=2,
-                 norm="instance"):
+                 norm="instance",
+                 pool_kernel_size=None,
+                 use_weight_norm=False,
+                 residual_scale=1.0):
         super().__init__()
         self.act = nn.LeakyReLU(negative_slope=0.2)
         self.ln1 = make_norm(norm, in_c)
         self.ln2 = make_norm(norm, out_c)
+        self.residual_scale = residual_scale
 
-        self.conv = nn.Conv2d(in_c,
-                              in_c,
-                              kernel_size=kernel_size,
-                              padding="same")
-        self.pool = nn.Conv2d(
-            in_channels=in_c,
-            out_channels=out_c,
-            kernel_size=(freq_ratio * kernel_multiplier + 1,
-                         ratio * kernel_multiplier + 1),
-            stride=(freq_ratio, ratio),
-            padding=((freq_ratio + 1) // 2 + (1 if freq_ratio > 1 else 0),
-                     (ratio + 1) // 2 + (1 if ratio > 1 else 0)),
+        self.conv = _maybe_weight_norm(
+            nn.Conv2d(in_c, in_c, kernel_size=kernel_size, padding="same"),
+            use_weight_norm,
+        )
+        if pool_kernel_size is None:
+            pool_kernel = (freq_ratio * kernel_multiplier + 1,
+                           ratio * kernel_multiplier + 1)
+            pool_padding = ((freq_ratio + 1) // 2 + (1 if freq_ratio > 1 else 0),
+                            (ratio + 1) // 2 + (1 if ratio > 1 else 0))
+        else:
+            pool_kernel = (pool_kernel_size, pool_kernel_size)
+            pool_padding = (pool_kernel_size // 2, pool_kernel_size // 2)
+        self.pool = _maybe_weight_norm(
+            nn.Conv2d(
+                in_channels=in_c,
+                out_channels=out_c,
+                kernel_size=pool_kernel,
+                stride=(freq_ratio, ratio),
+                padding=pool_padding,
+            ),
+            use_weight_norm,
         )
         self.proj_pool = nn.AvgPool2d(kernel_size=(freq_ratio, ratio),
                                       stride=(freq_ratio, ratio))
-        self.proj = nn.Conv2d(in_c, out_c, kernel_size=1, padding=0)
+        self.proj = _maybe_weight_norm(
+            nn.Conv2d(in_c, out_c, kernel_size=1, padding=0),
+            use_weight_norm,
+        )
 
     def forward(self, x):
         res = x.clone()
@@ -96,7 +119,10 @@ class DiscEncoderBlock2D(nn.Module):
         x = self.ln2(x)
         res = self.proj_pool(res)
         res = self.proj(res)
-        return x + res
+        out = x + res
+        if self.residual_scale != 1.0:
+            out = out * self.residual_scale
+        return out
 
 
 class DiscriminatorSTFT(nn.Module):
@@ -111,7 +137,12 @@ class DiscriminatorSTFT(nn.Module):
                  freq_ratios=None,
                  kernel_size=3,
                  audio_channels=1,
-                 norm="instance"):
+                 norm="instance",
+                 pre_kernel_size=7,
+                 pool_kernel_size=None,
+                 use_weight_norm=False,
+                 patch_output=False,
+                 residual_scale=1.0):
         super().__init__()
         if channels is None:
             channels = [32, 32, 64, 64, 128, 128]
@@ -131,10 +162,13 @@ class DiscriminatorSTFT(nn.Module):
                                              normalize=False,
                                              log1p=False)
 
-        self.preconv = nn.Conv2d(in_size,
-                                 channels[0],
-                                 kernel_size=7,
-                                 padding="same")
+        self.preconv = _maybe_weight_norm(
+            nn.Conv2d(in_size,
+                      channels[0],
+                      kernel_size=pre_kernel_size,
+                      padding="same"),
+            use_weight_norm,
+        )
         self.pre_ln = make_norm(norm, channels[0])
 
         n = len(time_ratios)
@@ -148,23 +182,40 @@ class DiscriminatorSTFT(nn.Module):
                     ratio=time_ratios[i],
                     freq_ratio=freq_ratios[i],
                     norm=norm,
+                    pool_kernel_size=pool_kernel_size,
+                    use_weight_norm=use_weight_norm,
+                    residual_scale=residual_scale,
                 ))
 
         if audio_channels == 2:
-            self.stereo_merge = DiscEncoderBlock2D(in_c=2 * channels[-1],
-                                                   out_c=channels[-1],
-                                                   kernel_size=kernel_size,
-                                                   ratio=1,
-                                                   freq_ratio=1,
-                                                   norm=norm)
+            self.stereo_merge = DiscEncoderBlock2D(
+                in_c=2 * channels[-1],
+                out_c=channels[-1],
+                kernel_size=kernel_size,
+                ratio=1,
+                freq_ratio=1,
+                norm=norm,
+                pool_kernel_size=pool_kernel_size,
+                use_weight_norm=use_weight_norm,
+                residual_scale=residual_scale,
+            )
 
-        freq_comp = int(np.prod(freq_ratios))
-        freq_stride = max(1, n_fft // freq_comp)
-        self.post_conv = nn.Conv2d(channels[-1],
-                                   1,
-                                   kernel_size=(freq_stride, 1),
-                                   stride=(freq_stride, 1),
-                                   padding=(((freq_stride + 1) // 2), 0))
+        if patch_output:
+            self.post_conv = _maybe_weight_norm(
+                nn.Conv2d(channels[-1], 1, kernel_size=3, padding=1),
+                use_weight_norm,
+            )
+        else:
+            freq_comp = int(np.prod(freq_ratios))
+            freq_stride = max(1, n_fft // freq_comp)
+            self.post_conv = _maybe_weight_norm(
+                nn.Conv2d(channels[-1],
+                          1,
+                          kernel_size=(freq_stride, 1),
+                          stride=(freq_stride, 1),
+                          padding=(((freq_stride + 1) // 2), 0)),
+                use_weight_norm,
+            )
 
     def forward(self, x):
         fmaps = []
@@ -245,10 +296,17 @@ class SpectroDiscriminator(nn.Module):
                  weights=None,
                  normalize_losses=True,
                  n_channels=1,
-                 norm=gin.REQUIRED):
-        """norm: normalisation layers of the discriminator, 'instance' (InstanceNorm2d) or 'group'
-        (GroupNorm(1, C), see make_norm). Required, with no default: v4.gin sets it to 'group'
-        (spectro_discriminator.SpectroDiscriminator.norm), a config without it fails."""
+                 norm=gin.REQUIRED,
+                 time_ratios=None,
+                 freq_ratios=None,
+                 kernel_size=3,
+                 pre_kernel_size=7,
+                 pool_kernel_size=None,
+                 use_weight_norm=False,
+                 patch_output=False,
+                 residual_scale=1.0):
+        """norm: normalisation layers of the discriminator, 'instance' (InstanceNorm2d), 'group'
+        (GroupNorm(1, C)) or 'none' (Identity, see make_norm). Required, with no default."""
         super().__init__()
         if n_ffts is None:
             n_ffts = [2048, 1024, 512, 256, 128]
@@ -265,9 +323,20 @@ class SpectroDiscriminator(nn.Module):
             hop_lengths=hop_lengths,
             channels=scaled_channels,
             audio_channels=n_channels,
-            norm=norm)
+            norm=norm,
+            time_ratios=time_ratios,
+            freq_ratios=freq_ratios,
+            kernel_size=kernel_size,
+            pre_kernel_size=pre_kernel_size,
+            pool_kernel_size=pool_kernel_size,
+            use_weight_norm=use_weight_norm,
+            patch_output=patch_output,
+            residual_scale=residual_scale)
         self.weights = weights
         self.normalize_losses = normalize_losses
+
+    def sub_discriminators(self):
+        return list(self.discriminators.discriminators)
 
     def get_losses_names(self):
         return [

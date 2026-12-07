@@ -1,0 +1,30 @@
+from __gin__ import dynamic_registration
+
+include "configs/v4.gin"
+
+import rave
+from rave import core
+from rave import spectro_discriminator
+
+# Faster, weight-normalized 2D PatchGAN discriminator (no GroupNorm/InstanceNorm,
+# smaller 3x3 kernels, front-loaded 16x time compression, mean over F and T).
+spectro_discriminator.SpectroDiscriminator:
+    norm = 'none'
+    use_weight_norm = True
+    pre_kernel_size = 3
+    pool_kernel_size = 3
+    time_ratios = [2, 2, 2, 2, 1, 1]
+    freq_ratios = [2, 2, 2, 2, 2, 2]
+    patch_output = True
+    residual_scale = 0.70710678
+
+rave.RAVE:
+    gan_loss = @core.relativistic_gan
+    r1_gamma = 1.0
+    r2_gamma = 1.0
+    gp_every = 4
+    gp_floor = 0.001
+    weights = {
+        'feature_matching': 10.,
+        'audio_distance': 1.,
+    }
